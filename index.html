@@ -325,6 +325,15 @@ function fairness(give, get){
   const g = adjSide(give), r = adjSide(get), m = Math.max(g, r) || 1;
   return {give:g, get:r, pct:(r - g) / m, rawGive:give.reduce((s,a)=>s+a.value,0), rawGet:get.reduce((s,a)=>s+a.value,0)};
 }
+// Other managers' likely approach, from the standings (or lineup strength before 3 games)
+function approachOf(rid){
+  const n = S.teams.length, r = (S.useStandings ? S.standing : S.lineupRank).get(rid);
+  return r <= n / 3 ? 'contend' : r > 2 * n / 3 ? 'rebuild' : 'balanced';
+}
+function approachLabel(rid){
+  const word = {contend:'likely contending', balanced:'likely balanced', rebuild:'likely rebuilding'}[approachOf(rid)];
+  return S.useStandings ? `${ord(S.standing.get(rid))} · ${word}` : word;
+}
 const gradeOf = z => z >= .5 ? 'Strength' : z <= -.5 ? 'Need' : 'Average';
 
 /* ---------- loading ---------- */
@@ -419,6 +428,7 @@ function build(league, rosters, users, traded, fc, cfg){
   const proj = S.teams.slice().sort(S.useStandings
     ? (a,b) => winPct(a) - winPct(b) || a.rec.pf - b.rec.pf
     : (a,b) => lineup.get(a.rid) - lineup.get(b.rid)).map(t => ({rid:t.rid}));
+  S.lineupRank = new Map(S.teams.slice().sort((a,b) => lineup.get(b.rid) - lineup.get(a.rid)).map((t,i) => [t.rid, i + 1]));
   S.standing = new Map(S.teams.slice().sort((a,b) => winPct(b) - winPct(a) || b.rec.pf - a.rec.pf).map((t,i) => [t.rid, i + 1]));
   const tierOf = new Map(proj.map((x,i) => [x.rid, i < proj.length/3 ? 'Early' : i < 2*proj.length/3 ? 'Mid' : 'Late']));
   const owner = new Map();
@@ -447,7 +457,7 @@ function build(league, rosters, users, traded, fc, cfg){
 /* ---------- analysis ---------- */
 function recompute(){
   if (!S.teams.length) return;
-  for (const t of S.teams) for (const a of t.assets) a.eff = effOf(a, S.mode);
+  for (const t of S.teams) for (const a of t.assets) { a.effBy = {contend:effOf(a,'contend'), balanced:effOf(a,'balanced'), rebuild:effOf(a,'rebuild')}; a.eff = a.effBy[S.mode]; }
   const W = WEIGHTS[S.mode];
   const rows = S.teams.map(t => {
     const b = posBreakdown(t.assets, effVal);
@@ -508,10 +518,12 @@ function findIdeas(){
   const all = [];
   for (const t of S.teams) {
     if (t.rid === me.rid) continue;
-    const theirBase = teamScore(t.assets, rawVal, WB);
+    // Judge their side the way they're likely playing it: contenders protect this season, rebuilders want youth and picks
+    const tm = approachOf(t.rid), tv = a => a.effBy[tm], TW = WEIGHTS[tm];
+    const theirBase = teamScore(t.assets, tv, TW);
     const cand = t.assets.filter(a => a.value >= 250);
     const gainMe = cand.map(a => ({a, g: teamScore(me.assets.concat([a]), effVal, W) - baseMy}));
-    const theirSurplus = cand.map(a => ({a, s: a.value - (theirBase - teamScore(without(t.assets, new Set([a.id])), rawVal, WB))}));
+    const theirSurplus = cand.map(a => ({a, s: a.value - (theirBase - teamScore(without(t.assets, new Set([a.id])), tv, TW))}));
     const theirPool = dedupe([...topBy(gainMe.filter(x => x.g > 0), 12, x => x.g).map(x => x.a), ...topBy(theirSurplus, 5, x => x.s).map(x => x.a)]).slice(0, 16);
     const getSets = pairs(theirPool);
     const theirPicks = t.assets.filter(a => a.kind === 'pick').sort((a,b) => a.value - b.value);
@@ -537,10 +549,11 @@ function findIdeas(){
       const gi = new Set(give.map(a => a.id)), ri = new Set(get.map(a => a.id));
       const myGain = teamScore(without(me.assets, gi).concat(get), effVal, W) - baseMy;
       if (myGain <= 0) continue;
-      const theirGain = teamScore(without(t.assets, ri).concat(give), rawVal, WB) - theirBase;
+      const theirGain = teamScore(without(t.assets, ri).concat(give), tv, TW) - theirBase;
       const bad = (f.pct > .04 ? 1 : 0) + (theirGain < 0 ? 1 : 0);
-      cands.push({partner:t, give, get, f, myGain, theirGain, odds: bad === 0 ? 'Likely' : bad === 1 ? 'Possible' : 'Long shot',
-        score: myGain + .4 * theirGain - (bad === 2 ? myGain * .3 : 0)});
+      cands.push({partner:t, partnerMode:tm, give, get, f, myGain, theirGain, odds: bad === 0 ? 'Likely' : bad === 1 ? 'Possible' : 'Long shot',
+        // A deal that hurts them is one they'll turn down, so their losses count heavily
+        score: myGain + .5 * theirGain + (theirGain < 0 ? 1.5 * theirGain : 0) - (bad === 2 ? myGain * .3 : 0)});
     }
     cands.sort((a,b) => b.score - a.score);
     // Varied shortlist: no player headlines more than two ideas
@@ -657,12 +670,12 @@ function renderIdeas(){
   else h += '<div class="ideas">' + list.map(c => {
     const i = S.ideas.indexOf(c);
     const chg = c.changes.length ? c.changes.map(x => `<span class="chg">${x.p === 'PICK' ? 'Picks' : x.p}: ${x.from} → ${x.to}</span>`).join(' ') : '<span>No grade changes</span>';
-    return `<article class="idea"><div class="head"><h3>${esc(c.partner.name)}</h3><span class="pill ${c.odds.replace(' ','')}">${c.odds}</span></div>
+    return `<article class="idea"><div class="head"><div><h3>${esc(c.partner.name)}</h3><span class="muted" style="font-size:.8rem">${approachLabel(c.partner.rid)}</span></div><span class="pill ${c.odds.replace(' ','')}">${c.odds}</span></div>
       <div class="sides"><div class="side"><span class="label">You give · <span class="num">${fmt(c.f.rawGive)}</span></span>${c.give.map(assetLine).join('')}</div>
       <div class="side"><span class="label">You get · <span class="num">${fmt(c.f.rawGet)}</span></span>${c.get.map(assetLine).join('')}</div></div>
       <div class="foot"><span>${fairText(c.f)}</span><span class="num">Your lineup ${sgn(c.myGain)}</span><span class="num">Theirs ${sgn(c.theirGain)}</span>${chg}<button class="linkbtn" data-open-calc="${i}" style="margin-left:auto">Edit in calculator</button></div></article>`;
   }).join('') + '</div>';
-  h += `<p class="muted" style="margin:0;font-size:.82rem">Likely: they gain lineup value and the deal isn't tilted toward you. Possible: one of those fails. Long shot: both fail. "Your lineup" counts starters fully, bench and picks partly, using ${S.mode} values. "Theirs" uses plain dynasty values, since you can't know their plans.</p>`;
+  h += `<p class="muted" style="margin:0;font-size:.82rem">Likely: they gain lineup value and the deal isn't tilted toward you. Possible: one of those fails. Long shot: both fail. "Your lineup" counts starters fully, bench and picks partly, using ${S.mode} values. "Theirs" judges the deal the way that manager is probably playing it: the top third of the standings as contenders, the bottom third as rebuilders, the rest balanced.</p>`;
   el.innerHTML = h;
   $('#fPartner').value = prev.partner; $('#fPos').value = prev.pos; $('#fShape').value = prev.shape;
 }
@@ -692,17 +705,16 @@ function renderCalcResult(){
   const f = fairness(give, get);
   const gi = new Set(give.map(a => a.id)), ri = new Set(get.map(a => a.id));
   const afterA = A.assets.filter(a => !gi.has(a.id)).concat(get), afterB = B.assets.filter(a => !ri.has(a.id)).concat(give);
-  // The team you're planning for is scored in your chosen mode; anyone else on plain dynasty values
-  const gain = (t, after) => t.rid === S.myRid
-    ? teamScore(after, effVal, WEIGHTS[S.mode]) - teamScore(t.assets, effVal, WEIGHTS[S.mode])
-    : teamScore(after, rawVal, WEIGHTS.balanced) - teamScore(t.assets, rawVal, WEIGHTS.balanced);
+  // The team you're planning for is scored in your chosen mode; anyone else by their likely approach
+  const gain = (t, after) => { const m = t.rid === S.myRid ? S.mode : approachOf(t.rid), v = a => a.effBy[m];
+    return teamScore(after, v, WEIGHTS[m]) - teamScore(t.assets, v, WEIGHTS[m]); };
   const gA = gain(A, afterA), gB = gain(B, afterB);
   const chg = (t, after) => { const b = gradesFor(t.assets).g, a = gradesFor(after).g; return GRADE_POS.filter(p => b[p] !== a[p]).map(p => `${p}: ${b[p]} → ${a[p]}`).join(', ') || 'None'; };
   const p = Math.round(Math.abs(f.pct) * 100);
   const verdict = p < 3 ? 'Even trade' : `${f.pct > 0 ? A.name : B.name} wins by ${p}%`;
   const near = x => Math.abs(x - S.tol / 100) <= TARGET_BAND + 1e-9;
   const lim = mine ? near(f.pct) : B.rid === S.myRid ? near(-f.pct) : null;
-  const modeTag = t => t.rid === S.myRid ? S.mode : 'dynasty';
+  const modeTag = t => t.rid === S.myRid ? S.mode : approachOf(t.rid);
   el.innerHTML = `<div class="result">
     <div><span class="label">Verdict</span><div class="big">${esc(verdict)}</div>${lim === null ? '' : `<span class="pill ${lim ? 'Likely' : 'Longshot'}">${lim ? 'On' : 'Off'} your ${tolText(S.tol)} target</span>`}</div>
     <div><span class="label">Value (raw / adjusted)</span><div class="num">${esc(A.name)}: ${fmt(f.rawGive)} / ${fmt(f.give)}</div><div class="num">${esc(B.name)}: ${fmt(f.rawGet)} / ${fmt(f.get)}</div></div>

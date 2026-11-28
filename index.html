@@ -171,6 +171,7 @@ footer{font-size:.8rem;color:var(--muted);padding-block:0 32px}
   .gcard{padding:10px}
   .gcard .pos{font-size:1.25rem}
   .strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .strip > div:first-child{grid-column:span 2}
   .strip .big{font-size:1.25rem}
   h2{font-size:1.2rem}
 }
@@ -399,7 +400,9 @@ function build(league, rosters, users, traded, fc, cfg){
       assets.push({id:'p'+pid, kind:'player', name:e.player.name, pos:e.player.position, nfl:e.player.maybeTeam || 'FA',
         age:e.player.maybeAge ?? null, value:e.value || 0, redraft:e.redraftValue ?? e.value ?? 0, trend:e.trend30Day || 0});
     }
-    return {rid:r.roster_id, name, ownerId:r.owner_id, coOwners:r.co_owners || [], assets};
+    const st = r.settings || {};
+    const rec = {w:st.wins || 0, l:st.losses || 0, t:st.ties || 0, pf:(st.fpts || 0) + (st.fpts_decimal || 0) / 100};
+    return {rid:r.roster_id, name, ownerId:r.owner_id, coOwners:r.co_owners || [], assets, rec};
   }).sort((a,b) => a.rid - b.rid);
 
   // Rookie picks: everyone owns their own, then apply Sleeper's traded picks
@@ -407,7 +410,16 @@ function build(league, rosters, users, traded, fc, cfg){
   const rounds = Math.min(league.settings?.draft_rounds || 4, 4);
   const firstSeason = seasons[0];
   // Early/Mid/Late for the nearest draft comes from each original team's projected finish (this-season lineup value)
-  const proj = S.teams.map(t => ({rid:t.rid, s:teamScore(t.assets, a => a.redraft, WEIGHTS.contend)})).sort((a,b) => a.s - b.s);
+  // Once 3+ games are played, project the draft order from the standings (win %, then points for);
+  // before that, from this-season lineup strength
+  const games = t => t.rec.w + t.rec.l + t.rec.t;
+  S.useStandings = S.teams.length > 0 && Math.min(...S.teams.map(games)) >= 3;
+  const lineup = new Map(S.teams.map(t => [t.rid, teamScore(t.assets, a => a.redraft, WEIGHTS.contend)]));
+  const winPct = t => games(t) ? (t.rec.w + t.rec.t / 2) / games(t) : 0;
+  const proj = S.teams.slice().sort(S.useStandings
+    ? (a,b) => winPct(a) - winPct(b) || a.rec.pf - b.rec.pf
+    : (a,b) => lineup.get(a.rid) - lineup.get(b.rid)).map(t => ({rid:t.rid}));
+  S.standing = new Map(S.teams.slice().sort((a,b) => winPct(b) - winPct(a) || b.rec.pf - a.rec.pf).map((t,i) => [t.rid, i + 1]));
   const tierOf = new Map(proj.map((x,i) => [x.rid, i < proj.length/3 ? 'Early' : i < 2*proj.length/3 ? 'Mid' : 'Late']));
   const owner = new Map();
   for (const s of seasons) for (let r = 1; r <= rounds; r++) for (const t of S.teams) owner.set(`${s}|${r}|${t.rid}`, t.rid);
@@ -531,13 +543,22 @@ function findIdeas(){
         score: myGain + .4 * theirGain - (bad === 2 ? myGain * .3 : 0)});
     }
     cands.sort((a,b) => b.score - a.score);
-    const useGet = {}, useGive = {}, keep = [];
-    for (const c of cands) {
-      const mg = topBy(c.get, 1, a => a.value)[0].id, mv = topBy(c.give, 1, a => a.value)[0].id;
-      if ((useGet[mg] || 0) >= 2 || (useGive[mv] || 0) >= 2) continue;
-      useGet[mg] = (useGet[mg] || 0) + 1; useGive[mv] = (useGive[mv] || 0) + 1;
-      keep.push(c); if (keep.length >= 5) break;
-    }
+    // Varied shortlist: no player headlines more than two ideas
+    const shortlist = (list, n) => {
+      const useGet = {}, useGive = {}, keep = [];
+      for (const c of list) {
+        const mg = topBy(c.get, 1, a => a.value)[0].id, mv = topBy(c.give, 1, a => a.value)[0].id;
+        if ((useGet[mg] || 0) >= 2 || (useGive[mv] || 0) >= 2) continue;
+        useGet[mg] = (useGet[mg] || 0) + 1; useGive[mv] = (useGive[mv] || 0) + 1;
+        keep.push(c); if (keep.length >= n) break;
+      }
+      return keep;
+    };
+    for (const c of cands) c.shape = `${c.give.length}-for-${c.get.length}`;
+    const keep = new Set(shortlist(cands, 5));
+    keep.forEach(c => c.top = true);
+    // Plus the best few of every deal shape, for the shape filter
+    for (const sh of new Set(cands.map(c => c.shape))) shortlist(cands.filter(c => c.shape === sh), 3).forEach(c => keep.add(c));
     all.push(...keep);
   }
   const me0 = gradesFor(me.assets).g;
@@ -545,7 +566,6 @@ function findIdeas(){
     const gi = new Set(c.give.map(a => a.id));
     const after = gradesFor(me.assets.filter(a => !gi.has(a.id)).concat(c.get)).g;
     c.changes = GRADE_POS.filter(p => after[p] !== me0[p]).map(p => ({p, from:me0[p], to:after[p]}));
-    c.shape = `${c.give.length}-for-${c.get.length}`;
   }
   return all.sort((a,b) => b.score - a.score);
 }
@@ -569,6 +589,7 @@ function renderTeam(){
   let h = `<div class="strip">
     <div><span class="label">Dynasty value rank</span><span class="big num">${ord(r.rankDyn)} <span class="muted" style="font-size:1rem">of ${n}</span></span></div>
     <div><span class="label">This-season lineup rank</span><span class="big num">${ord(r.rankWin)} <span class="muted" style="font-size:1rem">of ${n}</span></span></div>
+    <div><span class="label">Standings</span><span class="big num">${ord(S.standing.get(r.t.rid))} <span class="muted" style="font-size:1rem">${r.t.rec.w}-${r.t.rec.l}${r.t.rec.t ? '-' + r.t.rec.t : ''}</span></span><span class="muted" style="font-size:.82rem">${S.useStandings ? "Next draft's picks are tiered from standings" : 'Picks tiered from lineup strength until 3 games are played'}</span></div>
     <div><span class="label">Team window</span><span class="big">${window}</span><span class="muted" style="font-size:.82rem">Suggested mode: ${suggest}</span></div>
     <div><span class="label">Starter age (value-weighted)</span><span class="big num">${r.startAge ? r.startAge.toFixed(1) : '—'}</span></div>
   </div>
@@ -625,12 +646,12 @@ function renderIdeas(){
   <div class="filters">
     <div class="field"><label class="label" for="fPartner">Trade partner</label><select id="fPartner"><option value="">Best across league</option>${S.teams.filter(t => t.rid !== S.myRid).map(t => `<option value="${t.rid}">${esc(t.name)}</option>`).join('')}</select></div>
     <div class="field"><label class="label" for="fPos">Position you get</label><select id="fPos"><option value="">Any</option>${GRADE_POS.map(p => `<option>${p}</option>`).join('')}</select></div>
-    <div class="field"><label class="label" for="fShape">Deal shape</label><select id="fShape"><option value="">Any</option>${[...new Set(S.ideas.map(c => c.shape))].sort().map(s => `<option>${s}</option>`).join('')}</select></div>
+    <div class="field"><label class="label" for="fShape">Deal shape</label><select id="fShape"><option value="">Any</option>${[...new Set(S.ideas.map(c => c.shape))].sort().map(s => `<option value="${s}">${s.replace('-for-', ' for ')}</option>`).join('')}</select></div>
   </div>`;
   let list = S.ideas;
   if (prev.partner) list = list.filter(c => String(c.partner.rid) === prev.partner);
   if (prev.pos) list = list.filter(c => c.get.some(a => a.pos === prev.pos));
-  if (prev.shape) list = list.filter(c => c.shape === prev.shape);
+  list = prev.shape ? list.filter(c => c.shape === prev.shape) : list.filter(c => c.top);
   if (!prev.partner) { const per = {}; list = list.filter(c => (per[c.partner.rid] = (per[c.partner.rid] || 0) + 1) <= 3).slice(0, 15); }
   if (!list.length) h += `<div class="empty">No deals fit these filters. Widen the fairness band, clear a filter, or try another mode.</div>`;
   else h += '<div class="ideas">' + list.map(c => {

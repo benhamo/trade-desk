@@ -124,6 +124,7 @@ tr.mine td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
 .asset{display:flex;justify-content:space-between;gap:6px;font-size:.88rem;min-width:0}
 .asset .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .asset .pp{font-family:var(--font-data);font-size:.72rem;color:var(--muted);margin-right:4px}
+.idea .why{margin:0;font-size:.85rem;line-height:1.45;color:var(--ink)}
 .idea .foot{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:.82rem;color:var(--muted);border-top:1px solid var(--line);padding-top:8px;align-items:center}
 .chg{font-weight:600;color:var(--ink)}
 
@@ -579,8 +580,36 @@ function findIdeas(){
     const gi = new Set(c.give.map(a => a.id));
     const after = gradesFor(me.assets.filter(a => !gi.has(a.id)).concat(c.get)).g;
     c.changes = GRADE_POS.filter(p => after[p] !== me0[p]).map(p => ({p, from:me0[p], to:after[p]}));
+    c.why = whyOf(me, c);
   }
   return all.sort((a,b) => b.score - a.score);
+}
+
+// Plain-English reason for an idea: who starts, who sits, what it costs, and why they'd say yes
+function whyOf(me, c){
+  const list = xs => xs.length < 3 ? xs.join(' and ') : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
+  const slot = s => SLOT_LABEL[s] || s;
+  const gi = new Set(c.give.map(a => a.id));
+  const players = me.assets.filter(a => a.kind === 'player');
+  const before = fillLineup(players, effVal).starters, after = fillLineup(players.filter(a => !gi.has(a.id)).concat(c.get.filter(a => a.kind === 'player')), effVal).starters;
+  const startB = new Set(before.map(x => x.p.id)), startA = new Map(after.map(x => [x.p.id, x.slot]));
+  const inc = c.get.filter(a => a.kind === 'player');
+  const starts = inc.filter(a => startA.has(a.id)), sits = inc.filter(a => !startA.has(a.id));
+  const benched = before.filter(x => !gi.has(x.p.id) && !startA.has(x.p.id)).map(x => x.p.name);
+  const out = [];
+  if (starts.length) out.push(`${list(starts.map(a => `${a.name} (${slot(startA.get(a.id))})`))} start${starts.length > 1 ? '' : 's'} for you${benched.length ? `, sending ${list(benched)} to the bench` : ''}.`);
+  if (sits.length) out.push(`${list(sits.map(a => a.name))} ${sits.length > 1 ? 'are' : 'is'} bench depth${sits.some(a => a.age != null && a.age >= CLIFF[a.pos]) ? ' with little dynasty value left' : ''}.`);
+  const pk = c.give.filter(a => a.kind === 'pick'), st = c.give.filter(a => a.kind === 'player' && startB.has(a.id)), bn = c.give.filter(a => a.kind === 'player' && !startB.has(a.id));
+  const cost = [...pk.map(a => a.name), ...st.map(a => `starter ${a.name}`), ...bn.map(a => `bench ${a.pos} ${a.name}`)];
+  if (cost.length) out.push(`It costs your ${list(cost)}.`);
+  if (c.get.some(a => a.kind === 'pick')) out.push(`They add ${list(c.get.filter(a => a.kind === 'pick').map(a => a.name))} to even it up.`);
+  const avgAge = xs => { const p = xs.filter(a => a.kind === 'player' && a.age != null); return p.length ? p.reduce((s,a) => s + a.age, 0) / p.length : null; };
+  const ag = avgAge(c.give), ar = avgAge(c.get);
+  const younger = ag != null && ar != null && ag < ar - 1, gotPick = pk.length > 0;
+  out.push(c.theirGain < 0 ? 'It weakens their roster, so expect a no.'
+    : c.partnerMode === 'rebuild' ? (gotPick || younger ? `Fits their rebuild: they get ${[gotPick && (pk.length > 1 ? 'picks' : 'a pick'), younger && 'younger players'].filter(Boolean).join(' and ')}.` : 'It adds value to their rebuild.')
+    : c.partnerMode === 'contend' ? 'It helps their lineup this season.' : 'It adds value to their roster.');
+  return out.join(' ');
 }
 
 /* ---------- rendering ---------- */
@@ -673,6 +702,7 @@ function renderIdeas(){
     return `<article class="idea"><div class="head"><div><h3>${esc(c.partner.name)}</h3><span class="muted" style="font-size:.8rem">${approachLabel(c.partner.rid)}</span></div><span class="pill ${c.odds.replace(' ','')}">${c.odds}</span></div>
       <div class="sides"><div class="side"><span class="label">You give · <span class="num">${fmt(c.f.rawGive)}</span></span>${c.give.map(assetLine).join('')}</div>
       <div class="side"><span class="label">You get · <span class="num">${fmt(c.f.rawGet)}</span></span>${c.get.map(assetLine).join('')}</div></div>
+      <p class="why">${esc(c.why)}</p>
       <div class="foot"><span>${fairText(c.f)}</span><span class="num">Your lineup ${sgn(c.myGain)}</span><span class="num">Theirs ${sgn(c.theirGain)}</span>${chg}<button class="linkbtn" data-open-calc="${i}" style="margin-left:auto">Edit in calculator</button></div></article>`;
   }).join('') + '</div>';
   h += `<p class="muted" style="margin:0;font-size:.82rem">Likely: they gain lineup value and the deal isn't tilted toward you. Possible: one of those fails. Long shot: both fail. "Your lineup" counts starters fully, bench and picks partly, using ${S.mode} values. "Theirs" judges the deal the way that manager is probably playing it: the top third of the standings as contenders, the bottom third as rebuilders, the rest balanced.</p>`;

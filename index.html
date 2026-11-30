@@ -242,9 +242,9 @@ const ELIG = {QB:['QB'],RB:['RB'],WR:['WR'],TE:['TE'],FLEX:['RB','WR','TE'],WRRB
 const SLOT_LABEL = {SUPER_FLEX:'SF',FLEX:'FLEX',WRRB_FLEX:'W/R',REC_FLEX:'W/T'};
 // How much each part of a roster counts toward lineup strength, per mode
 const WEIGHTS = {
-  contend:  {bench:.30, deep:.05, pick:.35},
-  balanced: {bench:.35, deep:.12, pick:.45},
-  rebuild:  {bench:.40, deep:.20, pick:.90},
+  contend:  {bench:.30, deep:.05, pick:.35, ir:.20},
+  balanced: {bench:.35, deep:.12, pick:.45, ir:.45},
+  rebuild:  {bench:.40, deep:.20, pick:.90, ir:.80},
 };
 const CONSOLIDATION_P = 1.3; // >1 rewards the side with the better single asset
 const BENCH_IN_GRADE = .35;
@@ -293,8 +293,9 @@ function effOf(a, mode){
 const rawVal = a => a.value;
 const effVal = a => a.eff;
 
+// Players on injured reserve can't start; they count separately, like a stash
 function fillLineup(players, val){
-  const pool = players.slice().sort((a,b) => val(b) - val(a));
+  const pool = players.filter(p => !p.ir).sort((a,b) => val(b) - val(a));
   const used = new Set(), starters = [];
   for (const s of S.slots) {
     const p = pool.find(p => !used.has(p.id) && ELIG[s].includes(p.pos));
@@ -310,6 +311,7 @@ function teamScore(assets, val, W){
   const bc = {};
   for (const p of bench) { const c = bc[p.pos] = (bc[p.pos] || 0) + 1; s += val(p) * (c <= 2 ? W.bench : W.deep); }
   for (const p of picks) s += val(p) * W.pick;
+  for (const p of players) if (p.ir) s += val(p) * (W.ir || 0);
   return s;
 }
 function posBreakdown(assets, val){
@@ -319,6 +321,7 @@ function posBreakdown(assets, val){
   const bc = {};
   for (const p of bench) { bc[p.pos] = (bc[p.pos] || 0) + 1; if (bc[p.pos] <= 2) out[p.pos] += BENCH_IN_GRADE * val(p); }
   for (const a of assets) if (a.kind === 'pick') out.PICK += val(a);
+    else if (a.ir) out[a.pos] += BENCH_IN_GRADE * val(a);
   return {out, starters, bench};
 }
 function adjSide(side){ let s = 0; for (const a of side) s += Math.pow(Math.max(a.value, 0), CONSOLIDATION_P); return Math.pow(s, 1 / CONSOLIDATION_P); }
@@ -402,13 +405,13 @@ function build(league, rosters, users, traded, fc, cfg){
   S.teams = rosters.map(r => {
     const u = uById.get(r.owner_id);
     const name = u?.metadata?.team_name || u?.display_name || `Team ${r.roster_id}`;
-    const assets = [];
+    const assets = [], ir = new Set((r.reserve || []).map(String));
     for (const pid of (r.players || [])) {
       const e = bySid.get(String(pid));
       if (!e) { S.unvalued++; continue; }
       if (!POS.includes(e.player.position)) continue;
       assets.push({id:'p'+pid, kind:'player', name:e.player.name, pos:e.player.position, nfl:e.player.maybeTeam || 'FA',
-        age:e.player.maybeAge ?? null, value:e.value || 0, redraft:e.redraftValue ?? e.value ?? 0, trend:e.trend30Day || 0});
+        age:e.player.maybeAge ?? null, value:e.value || 0, redraft:e.redraftValue ?? e.value ?? 0, trend:e.trend30Day || 0, ir:ir.has(String(pid))});
     }
     const st = r.settings || {};
     const rec = {w:st.wins || 0, l:st.losses || 0, t:st.ties || 0, pf:(st.fpts || 0) + (st.fpts_decimal || 0) / 100};
@@ -594,13 +597,15 @@ function whyOf(me, c){
   const before = fillLineup(players, effVal).starters, after = fillLineup(players.filter(a => !gi.has(a.id)).concat(c.get.filter(a => a.kind === 'player')), effVal).starters;
   const startB = new Set(before.map(x => x.p.id)), startA = new Map(after.map(x => [x.p.id, x.slot]));
   const inc = c.get.filter(a => a.kind === 'player');
-  const starts = inc.filter(a => startA.has(a.id)), sits = inc.filter(a => !startA.has(a.id));
+  const starts = inc.filter(a => startA.has(a.id)), sits = inc.filter(a => !startA.has(a.id) && !a.ir), hurt = inc.filter(a => a.ir);
   const benched = before.filter(x => !gi.has(x.p.id) && !startA.has(x.p.id)).map(x => x.p.name);
   const out = [];
   if (starts.length) out.push(`${list(starts.map(a => `${a.name} (${slot(startA.get(a.id))})`))} start${starts.length > 1 ? '' : 's'} for you${benched.length ? `, sending ${list(benched)} to the bench` : ''}.`);
   if (sits.length) out.push(`${list(sits.map(a => a.name))} ${sits.length > 1 ? 'are' : 'is'} bench depth${sits.some(a => a.age != null && a.age >= CLIFF[a.pos]) ? ' with little dynasty value left' : ''}.`);
-  const pk = c.give.filter(a => a.kind === 'pick'), st = c.give.filter(a => a.kind === 'player' && startB.has(a.id)), bn = c.give.filter(a => a.kind === 'player' && !startB.has(a.id));
-  const cost = [...pk.map(a => a.name), ...st.map(a => `starter ${a.name}`), ...bn.map(a => `bench ${a.pos} ${a.name}`)];
+  if (hurt.length) out.push(`${list(hurt.map(a => a.name))} ${hurt.length > 1 ? 'are' : 'is'} on IR, so ${hurt.length > 1 ? 'they' : 'that'} won't help you this season.`);
+  const pk = c.give.filter(a => a.kind === 'pick'), st = c.give.filter(a => a.kind === 'player' && startB.has(a.id)),
+    inj = c.give.filter(a => a.kind === 'player' && a.ir), bn = c.give.filter(a => a.kind === 'player' && !startB.has(a.id) && !a.ir);
+  const cost = [...pk.map(a => a.name), ...st.map(a => `starter ${a.name}`), ...bn.map(a => `bench ${a.pos} ${a.name}`), ...inj.map(a => `${a.name} (on IR)`)];
   if (cost.length) out.push(`It costs your ${list(cost)}.`);
   if (c.get.some(a => a.kind === 'pick')) out.push(`They add ${list(c.get.filter(a => a.kind === 'pick').map(a => a.name))} to even it up.`);
   const avgAge = xs => { const p = xs.filter(a => a.kind === 'player' && a.age != null); return p.length ? p.reduce((s,a) => s + a.age, 0) / p.length : null; };
@@ -615,7 +620,7 @@ function whyOf(me, c){
 /* ---------- rendering ---------- */
 function assetLine(a){
   const tag = a.kind === 'pick' ? 'PICK' : a.pos;
-  const sub = a.kind === 'pick' ? (a.via ? ` · via ${esc(a.via)}` : '') : (a.age != null ? ` · ${a.age.toFixed(1)}` : '');
+  const sub = a.kind === 'pick' ? (a.via ? ` · via ${esc(a.via)}` : '') : (a.age != null ? ` · ${a.age.toFixed(1)}` : '') + (a.ir ? ' · <span class="down">IR</span>' : '');
   return `<div class="asset"><span class="nm"><span class="pp">${tag}</span>${esc(a.name)}<span class="muted">${sub}</span></span><span class="num">${fmt(a.value)}</span></div>`;
 }
 function fairText(f){
@@ -656,7 +661,7 @@ function renderTeam(){
     h += `<tr><td>${esc(a.name)}${a.via ? ` <span class="muted">via ${esc(a.via)}</span>` : ''}</td><td>${a.pos}</td><td>${a.kind === 'pick' ? '' : esc(a.nfl)}</td>
       <td class="r num ${old ? 'down' : ''}">${a.age != null ? a.age.toFixed(1) : ''}</td><td class="r num">${fmt(a.value)}</td><td class="r num">${fmt(a.eff)}</td>
       <td class="r num ${a.trend > 0 ? 'up' : a.trend < 0 ? 'down' : ''}">${a.kind === 'pick' ? '' : (a.trend > 0 ? '+' : '') + a.trend}</td>
-      <td>${slot ? `<span class="slot start">${SLOT_LABEL[slot] || slot}</span>` : a.kind === 'pick' ? '' : '<span class="slot">Bench</span>'}</td></tr>`;
+      <td>${slot ? `<span class="slot start">${SLOT_LABEL[slot] || slot}</span>` : a.kind === 'pick' ? '' : a.ir ? '<span class="slot down">IR</span>' : '<span class="slot">Bench</span>'}</td></tr>`;
   }
   el.innerHTML = h + '</tbody></table></div>';
 }
@@ -717,7 +722,7 @@ function renderCalc(){
   const A = teamOf(c.a), B = teamOf(c.partner);
   const opts = (exclude) => S.teams.filter(t => t.rid !== exclude).map(t => `<option value="${t.rid}">${esc(t.name)}${t.rid === S.myRid ? ' (planning)' : ''}</option>`).join('');
   const list = (assets, set, side) => assets.slice().sort((a,b) => b.value - a.value).map(a =>
-    `<label><input type="checkbox" data-side="${side}" value="${esc(a.id)}" ${set.has(a.id) ? 'checked' : ''}><span class="pp">${a.kind === 'pick' ? 'PICK' : a.pos}</span>${esc(a.name)}${a.via ? ` <span class="muted">via ${esc(a.via)}</span>` : ''}<span class="v num">${fmt(a.value)}</span></label>`).join('');
+    `<label><input type="checkbox" data-side="${side}" value="${esc(a.id)}" ${set.has(a.id) ? 'checked' : ''}><span class="pp">${a.kind === 'pick' ? 'PICK' : a.pos}</span>${esc(a.name)}${a.via ? ` <span class="muted">via ${esc(a.via)}</span>` : ''}${a.ir ? ' <span class="down">IR</span>' : ''}<span class="v num">${fmt(a.value)}</span></label>`).join('');
   el.innerHTML = `<div><h2>Trade calculator</h2><p class="muted" style="margin:4px 0 0">Pick any two teams and tick assets on both sides. Fairness uses FantasyCalc values with a consolidation adjustment, so two mid players don't automatically equal one star.</p></div>
     <div class="filters"><div class="field"><label class="label" for="cTeamA">Team A</label><select id="cTeamA">${opts(null)}</select></div>
     <div class="field"><label class="label" for="cPartner">Team B</label><select id="cPartner">${opts(c.a)}</select></div></div>
